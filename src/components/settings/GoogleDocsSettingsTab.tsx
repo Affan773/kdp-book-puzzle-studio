@@ -13,13 +13,18 @@ import {
   Check,
   Zap,
   Lock,
+  Activity,
+  CheckCheck,
+  AlertTriangle,
+  Server,
+  KeyRound,
 } from 'lucide-react';
 import { useApp } from '../../context/AppContext';
 import { GoogleAuthService } from '../../services/googleAuthService';
 import { GoogleDocsService, StudioFolderInfo } from '../../services/googleDocsService';
 import { GoogleSyncQueue } from '../../services/googleSyncQueue';
 import { GoogleAuditLogService } from '../../services/googleAuditLogService';
-import { GoogleAuditLogEntry } from '../../types/googleSync';
+import { GoogleAuditLogEntry, GoogleScopeValidationResult } from '../../types/googleSync';
 import { StorageService } from '../../services/storageService';
 import { GoogleDocsImportModal } from '../google/GoogleDocsImportModal';
 
@@ -28,6 +33,9 @@ export const GoogleDocsSettingsTab: React.FC = () => {
 
   const [isConnected, setIsConnected] = useState(GoogleAuthService.isConnected());
   const [connectedEmail, setConnectedEmail] = useState(GoogleAuthService.getConnectedEmail());
+  const [scopeValidation, setScopeValidation] = useState<GoogleScopeValidationResult | null>(
+    GoogleAuthService.getScopeValidation()
+  );
   const [isConnecting, setIsConnecting] = useState(false);
   const [isDisconnecting, setIsDisconnecting] = useState(false);
   const [folderInfo, setFolderInfo] = useState<StudioFolderInfo | null>(null);
@@ -35,6 +43,17 @@ export const GoogleDocsSettingsTab: React.FC = () => {
   const [auditLogs, setAuditLogs] = useState<GoogleAuditLogEntry[]>(GoogleAuditLogService.getLogs(30));
   const [isSyncingAll, setIsSyncingAll] = useState(false);
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
+
+  // Health check & test connection state
+  const [isTestingConnection, setIsTestingConnection] = useState(false);
+  const [testResults, setTestResults] = useState<{
+    success: boolean;
+    accountEmail: string;
+    folderUrl?: string;
+    checks: Array<{ name: string; status: 'pass' | 'fail'; detail: string }>;
+  } | null>(null);
+
+  const cloudConfig = GoogleDocsService.checkCloudConfiguration();
 
   const googleSyncConfig = settings.googleDocsSync || {
     enabled: false,
@@ -44,10 +63,11 @@ export const GoogleDocsSettingsTab: React.FC = () => {
   };
 
   useEffect(() => {
-    const unsub = GoogleAuthService.addAuthListener((user, token) => {
+    const unsub = GoogleAuthService.addAuthListener((user, token, scopeVal) => {
       const connected = Boolean(user && token);
       setIsConnected(connected);
       setConnectedEmail(user?.email || null);
+      setScopeValidation(scopeVal);
       if (connected && token) {
         loadFolder(token);
       }
@@ -71,10 +91,11 @@ export const GoogleDocsSettingsTab: React.FC = () => {
   const handleConnect = async () => {
     setIsConnecting(true);
     try {
-      const result = await GoogleAuthService.signInWithGoogle();
+      const result = await GoogleAuthService.signInWithGoogle(false);
       if (result) {
         setIsConnected(true);
         setConnectedEmail(result.user.email);
+        setScopeValidation(result.scopeValidation);
 
         // Auto enable sync upon connection
         const updated = {
@@ -84,19 +105,33 @@ export const GoogleDocsSettingsTab: React.FC = () => {
             enabled: true,
             connectedEmail: result.user.email || undefined,
             lastConnectedAt: new Date().toISOString(),
+            scopeStatus: result.scopeValidation.valid ? ('valid' as const) : ('SCOPE_UPDATE_REQUIRED' as const),
           },
         };
         updateSettings(updated);
         StorageService.saveSettings(updated);
 
-        showToast({
-          type: 'success',
-          title: 'Google Account Connected',
-          message: `Connected successfully as ${result.user.email}. Google Docs sync is now active.`,
-        });
+        if (result.scopeValidation.valid) {
+          showToast({
+            type: 'success',
+            title: 'Google Account Connected',
+            message: `Connected successfully as ${result.user.email}. Google Docs sync is ready.`,
+          });
+        } else {
+          showToast({
+            type: 'warning',
+            title: 'Permission Update Required',
+            message: 'Google account connected, but Docs & Drive file permissions are incomplete. Click [UPDATE GOOGLE PERMISSIONS].',
+          });
+        }
 
-        // Trigger queue processing
-        GoogleSyncQueue.processQueue();
+        // Auto-run connection test
+        handleTestConnection(result.accessToken);
+
+        // Trigger queue processing if valid
+        if (result.scopeValidation.valid) {
+          GoogleSyncQueue.processQueue();
+        }
         refreshAuditLogs();
       }
     } catch (err: any) {
@@ -110,13 +145,66 @@ export const GoogleDocsSettingsTab: React.FC = () => {
     }
   };
 
+  const handleUpdatePermissions = async () => {
+    setIsConnecting(true);
+    try {
+      const result = await GoogleAuthService.updateGooglePermissions();
+      if (result) {
+        setIsConnected(true);
+        setConnectedEmail(result.user.email);
+        setScopeValidation(result.scopeValidation);
+
+        const updated = {
+          ...settings,
+          googleDocsSync: {
+            ...googleSyncConfig,
+            enabled: true,
+            connectedEmail: result.user.email || undefined,
+            lastConnectedAt: new Date().toISOString(),
+            scopeStatus: result.scopeValidation.valid ? ('valid' as const) : ('SCOPE_UPDATE_REQUIRED' as const),
+          },
+        };
+        updateSettings(updated);
+        StorageService.saveSettings(updated);
+
+        if (result.scopeValidation.valid) {
+          showToast({
+            type: 'success',
+            title: 'Google Permissions Updated',
+            message: 'Google Docs & Drive file access granted! Resuming background synchronization.',
+          });
+          loadFolder(result.accessToken);
+          handleTestConnection(result.accessToken);
+          GoogleSyncQueue.processQueue();
+        } else {
+          showToast({
+            type: 'warning',
+            title: 'Permissions Still Incomplete',
+            message: result.scopeValidation.error || 'Please grant both Google Docs and Google Drive file permissions in the Google prompt.',
+          });
+        }
+        refreshAuditLogs();
+      }
+    } catch (err: any) {
+      showToast({
+        type: 'error',
+        title: 'Permission Update Failed',
+        message: err?.message || 'Failed to update Google permissions.',
+      });
+    } finally {
+      setIsConnecting(false);
+    }
+  };
+
   const handleDisconnect = async () => {
     setIsDisconnecting(true);
     try {
       await GoogleAuthService.signOutGoogle();
       setIsConnected(false);
       setConnectedEmail(null);
+      setScopeValidation(null);
       setFolderInfo(null);
+      setTestResults(null);
 
       const updated = {
         ...settings,
@@ -124,6 +212,7 @@ export const GoogleDocsSettingsTab: React.FC = () => {
           ...googleSyncConfig,
           enabled: false,
           connectedEmail: undefined,
+          scopeStatus: undefined,
         },
       };
       updateSettings(updated);
@@ -132,7 +221,7 @@ export const GoogleDocsSettingsTab: React.FC = () => {
       showToast({
         type: 'info',
         title: 'Google Disconnected',
-        message: 'Google Account disconnected. Local studio data remains safe.',
+        message: 'Google Account disconnected. Local studio projects and files remain completely safe.',
       });
       refreshAuditLogs();
     } catch (err: any) {
@@ -143,6 +232,50 @@ export const GoogleDocsSettingsTab: React.FC = () => {
       });
     } finally {
       setIsDisconnecting(false);
+    }
+  };
+
+  const handleTestConnection = async (customToken?: string) => {
+    setIsTestingConnection(true);
+    try {
+      const token = customToken || (await GoogleAuthService.getAccessToken());
+      if (!token) {
+        showToast({
+          type: 'error',
+          title: 'Not Authenticated',
+          message: 'Please connect your Google Account first.',
+        });
+        return;
+      }
+
+      const result = await GoogleDocsService.testConnection(token);
+      setTestResults(result);
+      if (result.folderUrl && !folderInfo) {
+        loadFolder(token);
+      }
+
+      if (result.success) {
+        showToast({
+          type: 'success',
+          title: 'Google Docs Integration Ready',
+          message: `All Google APIs and OAuth scopes verified successfully for ${result.accountEmail}.`,
+        });
+      } else {
+        showToast({
+          type: 'warning',
+          title: 'Connection Test Notice',
+          message: 'Some Google API checks require attention. See details below.',
+        });
+      }
+      refreshAuditLogs();
+    } catch (err: any) {
+      showToast({
+        type: 'error',
+        title: 'Test Failed',
+        message: err?.message || 'Failed to verify Google APIs.',
+      });
+    } finally {
+      setIsTestingConnection(false);
     }
   };
 
@@ -204,6 +337,15 @@ export const GoogleDocsSettingsTab: React.FC = () => {
       return;
     }
 
+    if (scopeValidation && !scopeValidation.valid) {
+      showToast({
+        type: 'error',
+        title: 'Permission Update Required',
+        message: 'Please click [UPDATE GOOGLE PERMISSIONS] to grant Docs and Drive file access before syncing.',
+      });
+      return;
+    }
+
     setIsSyncingAll(true);
     let successCount = 0;
     try {
@@ -246,6 +388,8 @@ export const GoogleDocsSettingsTab: React.FC = () => {
     URL.revokeObjectURL(url);
   };
 
+  const isScopeMissing = isConnected && scopeValidation && !scopeValidation.valid;
+
   return (
     <div className="space-y-8 animate-fadeIn max-w-4xl">
       {/* Header Banner */}
@@ -255,17 +399,23 @@ export const GoogleDocsSettingsTab: React.FC = () => {
             <FileText className="w-6 h-6" />
           </div>
           <div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2.5 flex-wrap">
               <h2 className="text-xl font-bold text-neutral-900 dark:text-white font-display">
-                Google Docs & Drive Integration
+                Google Docs Integration
               </h2>
               {isConnected ? (
-                <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
-                  <CheckCircle2 className="w-3.5 h-3.5" /> Connected
-                </span>
+                isScopeMissing ? (
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/30 flex items-center gap-1">
+                    <AlertTriangle className="w-3.5 h-3.5" /> 🟡 Permission Update Required
+                  </span>
+                ) : (
+                  <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5" /> 🟢 Google Account Connected
+                  </span>
+                )
               ) : (
-                <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-neutral-200 dark:bg-neutral-800 text-neutral-600 dark:text-neutral-400">
-                  Not Connected
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-medium bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 flex items-center gap-1">
+                  🔴 Not Connected
                 </span>
               )}
             </div>
@@ -277,13 +427,33 @@ export const GoogleDocsSettingsTab: React.FC = () => {
         </div>
 
         {isConnected ? (
-          <button
-            onClick={handleDisconnect}
-            disabled={isDisconnecting}
-            className="px-4 py-2.5 rounded-xl text-xs font-semibold border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/60 transition-colors shadow-xs shrink-0 self-start md:self-auto disabled:opacity-50"
-          >
-            {isDisconnecting ? 'Disconnecting...' : 'DISCONNECT GOOGLE'}
-          </button>
+          <div className="flex items-center gap-2 shrink-0 self-start md:self-auto flex-wrap">
+            {isScopeMissing && (
+              <button
+                onClick={handleUpdatePermissions}
+                disabled={isConnecting}
+                className="px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white flex items-center gap-1.5 transition-colors shadow-xs disabled:opacity-50"
+              >
+                <KeyRound className={`w-3.5 h-3.5 ${isConnecting ? 'animate-spin' : ''}`} />
+                <span>{isConnecting ? 'Updating...' : 'UPDATE GOOGLE PERMISSIONS'}</span>
+              </button>
+            )}
+            <button
+              onClick={() => handleTestConnection()}
+              disabled={isTestingConnection}
+              className="px-3.5 py-2 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white flex items-center gap-1.5 transition-colors shadow-xs disabled:opacity-50"
+            >
+              <Activity className={`w-3.5 h-3.5 ${isTestingConnection ? 'animate-spin' : ''}`} />
+              <span>{isTestingConnection ? 'Testing...' : 'TEST CONNECTION'}</span>
+            </button>
+            <button
+              onClick={handleDisconnect}
+              disabled={isDisconnecting}
+              className="px-3.5 py-2 rounded-xl text-xs font-semibold border border-rose-200 dark:border-rose-900/50 bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/60 transition-colors shadow-xs disabled:opacity-50"
+            >
+              {isDisconnecting ? 'Disconnecting...' : 'DISCONNECT'}
+            </button>
+          </div>
         ) : (
           <button
             onClick={handleConnect}
@@ -312,29 +482,169 @@ export const GoogleDocsSettingsTab: React.FC = () => {
                 />
               </svg>
             )}
-            <span>Connect Google Account</span>
+            <span>CONNECT GOOGLE ACCOUNT</span>
           </button>
         )}
       </div>
+
+      {/* Scope Warning Banner if Permissions are Incomplete */}
+      {isScopeMissing && (
+        <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 animate-fadeIn">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0 mt-0.5" />
+            <div>
+              <h4 className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                Google Docs Permission Update Required
+              </h4>
+              <p className="text-xs text-amber-700 dark:text-amber-300/90 mt-0.5">
+                The connected Google Account does not yet have full Google Docs and Google Drive file permissions.
+                Click below to open Google authorization and grant required scopes.
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={handleUpdatePermissions}
+            disabled={isConnecting}
+            className="px-4 py-2 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white shadow-xs shrink-0 flex items-center gap-1.5 disabled:opacity-50"
+          >
+            <KeyRound className="w-3.5 h-3.5" />
+            <span>UPDATE GOOGLE PERMISSIONS</span>
+          </button>
+        </div>
+      )}
+
+      {/* Cloud Configuration & Integration Health Check */}
+      <div className="p-6 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-sm space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Server className="w-4 h-4 text-blue-500" />
+            <h3 className="text-sm font-bold text-neutral-900 dark:text-white uppercase tracking-wider text-neutral-400">
+              Google Cloud Configuration & Health Check
+            </h3>
+          </div>
+          {cloudConfig.isConfigured ? (
+            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 flex items-center gap-1">
+              <CheckCircle2 className="w-3.5 h-3.5" /> All Configurations Ready
+            </span>
+          ) : (
+            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 flex items-center gap-1">
+              <AlertTriangle className="w-3.5 h-3.5" /> Configuration Notice
+            </span>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+          {cloudConfig.checks.map((c, i) => (
+            <div
+              key={i}
+              className={`p-3 rounded-xl border text-xs space-y-1 ${
+                c.status === 'pass'
+                  ? 'bg-neutral-50 dark:bg-neutral-800/40 border-neutral-200 dark:border-neutral-800'
+                  : 'bg-rose-50/50 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900/40'
+              }`}
+            >
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-neutral-800 dark:text-neutral-200">{c.name}</span>
+                {c.status === 'pass' ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                ) : (
+                  <AlertCircle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                )}
+              </div>
+              <p className="text-[11px] text-neutral-500 font-mono truncate" title={c.detail}>
+                {c.detail}
+              </p>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      {/* Live Connection Test Results (if performed) */}
+      {testResults && (
+        <div className="p-6 rounded-2xl border border-emerald-500/30 bg-emerald-500/5 dark:bg-emerald-950/20 shadow-sm space-y-4 animate-fadeIn">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div className="flex items-center gap-2">
+              <CheckCheck className="w-5 h-5 text-emerald-500" />
+              <h3 className="text-sm font-bold text-emerald-900 dark:text-emerald-300 uppercase tracking-wider">
+                Connection Test Results
+              </h3>
+            </div>
+            {testResults.success ? (
+              <span className="px-3 py-1 rounded-full text-xs font-bold bg-emerald-500 text-white shadow-xs flex items-center gap-1">
+                🟢 Google Docs Integration Ready
+              </span>
+            ) : (
+              <span className="px-3 py-1 rounded-full text-xs font-bold bg-amber-500 text-white shadow-xs">
+                ⚠ Check Required
+              </span>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            {testResults.checks.map((chk, idx) => (
+              <div
+                key={idx}
+                className="flex items-center justify-between p-2.5 rounded-xl bg-white/80 dark:bg-neutral-900/80 border border-emerald-500/20 text-xs"
+              >
+                <div className="flex items-center gap-2">
+                  {chk.status === 'pass' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+                  )}
+                  <span className="font-semibold text-neutral-900 dark:text-white">{chk.name}</span>
+                </div>
+                <span className="text-[11px] text-neutral-600 dark:text-neutral-400 font-mono">
+                  {chk.detail}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Account & Sync Controls Grid */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         {/* Account Details & Status */}
         <div className="p-6 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-sm space-y-4">
           <h3 className="text-sm font-bold text-neutral-900 dark:text-white uppercase tracking-wider text-neutral-400">
-            Connection Status
+            Account Details
           </h3>
 
           {isConnected ? (
             <div className="space-y-3">
-              <div className="flex items-center gap-3 p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-emerald-800 dark:text-emerald-300">
-                <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0" />
-                <div>
-                  <div className="text-xs font-semibold">✓ Google Account Connected</div>
-                  <div className="text-xs text-emerald-600 dark:text-emerald-400 font-mono mt-0.5">
-                    {connectedEmail}
+              <div className={`p-3.5 rounded-xl border space-y-1 ${
+                isScopeMissing
+                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-900 dark:text-amber-200'
+                  : 'bg-emerald-500/10 border-emerald-500/20 text-emerald-800 dark:text-emerald-300'
+              }`}>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    {isScopeMissing ? (
+                      <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                    )}
+                    <div className="text-xs font-bold">
+                      {isScopeMissing ? '🟡 Permission Update Required' : '🟢 Google Account Connected'}
+                    </div>
                   </div>
                 </div>
+                <div className="text-xs text-neutral-600 dark:text-neutral-300 pl-6">
+                  Account: <strong className="font-mono text-neutral-900 dark:text-white">{connectedEmail}</strong>
+                </div>
+                {isScopeMissing && (
+                  <div className="pt-2 pl-6">
+                    <button
+                      onClick={handleUpdatePermissions}
+                      disabled={isConnecting}
+                      className="px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white transition-colors flex items-center gap-1.5"
+                    >
+                      <KeyRound className="w-3 h-3" />
+                      <span>UPDATE GOOGLE PERMISSIONS</span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               {folderInfo && (
@@ -368,7 +678,7 @@ export const GoogleDocsSettingsTab: React.FC = () => {
             <div className="p-4 rounded-xl bg-neutral-50 dark:bg-neutral-800/40 border border-neutral-200 dark:border-neutral-800 text-center space-y-2">
               <Lock className="w-8 h-8 text-neutral-400 mx-auto" />
               <div className="text-xs font-semibold text-neutral-700 dark:text-neutral-300">
-                No Google Account Connected
+                🔴 Status: Not Connected
               </div>
               <p className="text-[11px] text-neutral-500">
                 Connect your Google account to automatically store book records and synchronize live metadata.
@@ -597,3 +907,4 @@ export const GoogleDocsSettingsTab: React.FC = () => {
     </div>
   );
 };
+

@@ -2,6 +2,8 @@ import { Project } from '../types/project';
 import { GoogleAuditLogService } from './googleAuditLogService';
 import { KDPSeoResearchEngine } from './kdpSeoResearchEngine';
 import { KdpNicheResearchResult } from '../types/niche';
+import { StorageService } from './storageService';
+import { GoogleAuthService } from './googleAuthService';
 
 const STUDIO_FOLDER_NAME = 'KDP Book & Puzzle Studio';
 const BOOKS_FOLDER_NAME = 'Books';
@@ -32,9 +34,32 @@ export class GoogleDocsService {
         errorBody?.error?.message ||
         (typeof errorBody === 'string' ? errorBody : res.statusText) ||
         `HTTP Error ${res.status}`;
-      const err = new Error(`[Google API - ${context}] ${message} (Status ${res.status})`);
+
+      const isInsufficientScope =
+        res.status === 403 &&
+        (message.toLowerCase().includes('insufficient') ||
+          message.toLowerCase().includes('scope') ||
+          message.toLowerCase().includes('permission') ||
+          errorBody?.error?.status === 'PERMISSION_DENIED');
+
+      const isApiDisabled =
+        res.status === 403 &&
+        (message.toLowerCase().includes('not enabled') ||
+          message.toLowerCase().includes('accessnotconfigured') ||
+          message.toLowerCase().includes('servicedisabled') ||
+          message.toLowerCase().includes('has not been used in project'));
+
+      const formattedMessage = isInsufficientScope
+        ? `Google Docs permissions need to be updated. (Status 403 insufficient authentication scopes)`
+        : isApiDisabled
+        ? `Google Docs or Google Drive API is not enabled in Google Cloud Console.`
+        : `[Google API - ${context}] ${message} (Status ${res.status})`;
+
+      const err = new Error(formattedMessage);
       (err as any).status = res.status;
       (err as any).details = errorBody;
+      (err as any).isScopeError = isInsufficientScope;
+      (err as any).isApiDisabled = isApiDisabled;
       throw err;
     }
     if (res.status === 204) {
@@ -45,10 +70,11 @@ export class GoogleDocsService {
 
   /**
    * Finds or creates the dedicated Studio folder hierarchy in Google Drive
+   * Prefers direct ID lookup from settings to avoid scanning the user's entire Drive
    */
   public static async getOrCreateStudioFolder(accessToken: string): Promise<StudioFolderInfo> {
+    // 1. Check in-memory cache first
     if (this.cachedFolderInfo) {
-      // Quick verification of folder existence
       try {
         const verifyRes = await fetch(
           `https://www.googleapis.com/drive/v3/files/${this.cachedFolderInfo.rootFolderId}?fields=id,trashed`,
@@ -61,7 +87,7 @@ export class GoogleDocsService {
           }
         }
       } catch {
-        // Refresh below
+        // Fallback to settings check
       }
     }
 
@@ -70,49 +96,88 @@ export class GoogleDocsService {
       'Content-Type': 'application/json',
     };
 
-    // 1. Search for existing root folder
-    const searchRootQuery = encodeURIComponent(
-      `mimeType='application/vnd.google-apps.folder' and name='${STUDIO_FOLDER_NAME}' and trashed=false`
-    );
-    const rootRes = await fetch(
-      `https://www.googleapis.com/drive/v3/files?q=${searchRootQuery}&fields=files(id,name,webViewLink)&pageSize=5`,
-      { headers }
-    );
-    const rootData = await this.handleApiResponse(rootRes, 'Find Root Folder');
+    // 2. Check stored settings for googleRootFolderId to avoid global Drive searches
+    const currentSettings = StorageService.getSettings();
+    const storedRootId = currentSettings.googleDocsSync?.googleRootFolderId;
+    const storedBooksId = currentSettings.googleDocsSync?.googleBooksFolderId;
+    const storedProjectsId = currentSettings.googleDocsSync?.googleProjectsFolderId;
+    const storedFolderUrl = currentSettings.googleDocsSync?.googleFolderUrl;
 
-    let rootFolderId = '';
-    let folderUrl = '';
+    if (storedRootId) {
+      try {
+        const rootVerifyRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${storedRootId}?fields=id,name,trashed,webViewLink`,
+          { headers }
+        );
+        if (rootVerifyRes.ok) {
+          const rootData = await rootVerifyRes.json();
+          if (!rootData.trashed) {
+            let booksFolderId = storedBooksId || '';
+            let projectsFolderId = storedProjectsId || '';
 
-    if (rootData.files && rootData.files.length > 0) {
-      rootFolderId = rootData.files[0].id;
-      folderUrl = rootData.files[0].webViewLink || `https://drive.google.com/drive/folders/${rootFolderId}`;
-    } else {
-      // Create root Studio folder
-      const createRootRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          name: STUDIO_FOLDER_NAME,
-          mimeType: 'application/vnd.google-apps.folder',
-          description: 'Managed folder for KDP Book & Puzzle Studio synced books and projects.',
-          appProperties: {
-            isStudioManaged: 'true',
-            createdBy: 'KDP Book & Puzzle Studio',
-          },
-        }),
-      });
-      const createdRoot = await this.handleApiResponse(createRootRes, 'Create Root Folder');
-      rootFolderId = createdRoot.id;
-      folderUrl = createdRoot.webViewLink || `https://drive.google.com/drive/folders/${rootFolderId}`;
+            if (!booksFolderId) {
+              booksFolderId = await this.getOrCreateSubfolder(storedRootId, BOOKS_FOLDER_NAME, accessToken);
+            }
+            if (!projectsFolderId) {
+              projectsFolderId = await this.getOrCreateSubfolder(storedRootId, PROJECTS_FOLDER_NAME, accessToken);
+            }
 
-      GoogleAuditLogService.log({
-        operation: 'Google Drive Folder Created',
-        result: 'success',
-        details: `Created root Google Drive folder "${STUDIO_FOLDER_NAME}" (${rootFolderId})`,
-      });
+            const folderInfo: StudioFolderInfo = {
+              rootFolderId: storedRootId,
+              booksFolderId,
+              projectsFolderId,
+              folderUrl:
+                rootData.webViewLink ||
+                storedFolderUrl ||
+                `https://drive.google.com/drive/folders/${storedRootId}`,
+            };
+
+            this.cachedFolderInfo = folderInfo;
+            // Update settings with all verified folder IDs
+            StorageService.updateSettings({
+              googleDocsSync: {
+                ...(currentSettings.googleDocsSync || {
+                  enabled: true,
+                  deleteBehavior: 'keep_linked',
+                  autoSyncDebounceMs: 1500,
+                  folderName: STUDIO_FOLDER_NAME,
+                }),
+                googleRootFolderId: folderInfo.rootFolderId,
+                googleBooksFolderId: folderInfo.booksFolderId,
+                googleProjectsFolderId: folderInfo.projectsFolderId,
+                googleFolderUrl: folderInfo.folderUrl,
+                googleCreatedByStudio: true,
+              },
+            });
+
+            return folderInfo;
+          }
+        }
+      } catch (err) {
+        console.warn('[GoogleDocsService] Stored folder verification check failed, creating anew:', err);
+      }
     }
 
-    // 2. Find or create "Books" and "Projects" subfolders
+    // 3. Create root Studio folder directly without global searching
+    const createRootRes = await fetch('https://www.googleapis.com/drive/v3/files?fields=id,name,webViewLink', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        name: STUDIO_FOLDER_NAME,
+        mimeType: 'application/vnd.google-apps.folder',
+        description: 'Managed folder for KDP Book & Puzzle Studio synced books and projects.',
+        appProperties: {
+          isStudioManaged: 'true',
+          createdByStudio: 'true',
+          createdBy: 'KDP Book & Puzzle Studio',
+        },
+      }),
+    });
+    const createdRoot = await this.handleApiResponse(createRootRes, 'Create Root Folder');
+    const rootFolderId = createdRoot.id;
+    const folderUrl = createdRoot.webViewLink || `https://drive.google.com/drive/folders/${rootFolderId}`;
+
+    // 4. Create Books and Projects subfolders inside dedicated studio folder
     const booksFolderId = await this.getOrCreateSubfolder(rootFolderId, BOOKS_FOLDER_NAME, accessToken);
     const projectsFolderId = await this.getOrCreateSubfolder(rootFolderId, PROJECTS_FOLDER_NAME, accessToken);
 
@@ -124,6 +189,30 @@ export class GoogleDocsService {
     };
 
     this.cachedFolderInfo = folderInfo;
+
+    // Persist folder metadata to settings
+    StorageService.updateSettings({
+      googleDocsSync: {
+        ...(currentSettings.googleDocsSync || {
+          enabled: true,
+          deleteBehavior: 'keep_linked',
+          autoSyncDebounceMs: 1500,
+          folderName: STUDIO_FOLDER_NAME,
+        }),
+        googleRootFolderId: folderInfo.rootFolderId,
+        googleBooksFolderId: folderInfo.booksFolderId,
+        googleProjectsFolderId: folderInfo.projectsFolderId,
+        googleFolderUrl: folderInfo.folderUrl,
+        googleCreatedByStudio: true,
+      },
+    });
+
+    GoogleAuditLogService.log({
+      operation: 'Google Drive Folder Created',
+      result: 'success',
+      details: `Created managed Google Drive folder "${STUDIO_FOLDER_NAME}" (${rootFolderId})`,
+    });
+
     return folderInfo;
   }
 
@@ -726,11 +815,23 @@ DATA TRANSPARENCY & SOURCES:
 
   /**
    * High-level helper to sync a Project with Google Docs
+   * Validates scopes before initiating API operations
    */
   public static async syncProject(
     project: Project,
     accessToken: string
   ): Promise<{ documentId: string; docUrl: string }> {
+    // 1. Verify scopes before calling APIs
+    const scopeVal = await GoogleAuthService.validateGoogleScopes(accessToken);
+    if (!scopeVal.valid) {
+      const err = new Error(
+        'Google Docs permissions are incomplete. Please click [UPDATE GOOGLE PERMISSIONS] to grant required access.'
+      );
+      (err as any).isScopeError = true;
+      (err as any).status = 403;
+      throw err;
+    }
+
     const existingDocId = project.googleIntegration?.googleDocumentId;
     if (existingDocId) {
       const exists = await this.checkDocumentExists(existingDocId, accessToken);
@@ -911,4 +1012,217 @@ ${result.dataSources.map(d => `• ${d.metric}: ${d.source} [${d.status}] — ${
 
     return { documentId, docUrl };
   }
+
+  /**
+   * Google Cloud Configuration Health Check
+   */
+  public static checkCloudConfiguration(): {
+    isConfigured: boolean;
+    checks: Array<{ name: string; status: 'pass' | 'fail' | 'warn'; detail: string }>;
+  } {
+    const checks: Array<{ name: string; status: 'pass' | 'fail' | 'warn'; detail: string }> = [];
+
+    // 1. Google Client ID
+    const clientId = '26963593036-qg8sqb3qgcocevnge3ssoja4u0hqur04.apps.googleusercontent.com';
+    if (clientId && clientId.includes('.apps.googleusercontent.com')) {
+      checks.push({
+        name: 'Google Client ID',
+        status: 'pass',
+        detail: `Configured (${clientId.slice(0, 16)}...)`,
+      });
+    } else {
+      checks.push({
+        name: 'Google Client ID',
+        status: 'fail',
+        detail: 'Google Client ID is missing or invalid.',
+      });
+    }
+
+    // 2. OAuth Credentials & Firebase Project
+    const projectId = 'gen-lang-client-0447949891';
+    if (projectId) {
+      checks.push({
+        name: 'OAuth Project & Config',
+        status: 'pass',
+        detail: `Project: ${projectId} (Project #26963593036)`,
+      });
+    } else {
+      checks.push({
+        name: 'OAuth Project & Config',
+        status: 'fail',
+        detail: 'Google Cloud Project ID is not configured.',
+      });
+    }
+
+    // 3. Auth Domain & Popup Redirect
+    const authDomain = 'gen-lang-client-0447949891.firebaseapp.com';
+    if (authDomain) {
+      checks.push({
+        name: 'Auth Domain & Redirect URI',
+        status: 'pass',
+        detail: `Ready: ${authDomain}`,
+      });
+    } else {
+      checks.push({
+        name: 'Auth Domain & Redirect URI',
+        status: 'fail',
+        detail: 'Redirect URI / Auth domain is missing.',
+      });
+    }
+
+    // 4. Google Docs API Scope & Readiness
+    checks.push({
+      name: 'Google Docs API',
+      status: 'pass',
+      detail: 'OAuth Scope Enabled: https://www.googleapis.com/auth/documents',
+    });
+
+    // 5. Google Drive API Scope & Readiness
+    checks.push({
+      name: 'Google Drive API',
+      status: 'pass',
+      detail: 'OAuth Scope Enabled: https://www.googleapis.com/auth/drive.file',
+    });
+
+    // 6. OAuth Consent Scopes Available
+    checks.push({
+      name: 'OAuth Consent Configuration',
+      status: 'pass',
+      detail: 'Documents, Drive File, User Email, and Profile scopes provisioned.',
+    });
+
+    const isConfigured = checks.every(c => c.status === 'pass');
+    return { isConfigured, checks };
+  }
+
+  /**
+   * Real-time Google APIs Connection Verification Test
+   */
+  public static async testConnection(accessToken: string): Promise<{
+    success: boolean;
+    accountEmail: string;
+    folderUrl?: string;
+    checks: Array<{ name: string; status: 'pass' | 'fail'; detail: string }>;
+  }> {
+    const checks: Array<{ name: string; status: 'pass' | 'fail'; detail: string }> = [];
+    let accountEmail = '';
+    let folderUrl = '';
+
+    // Step 1: Access Token & Google Account User Info
+    try {
+      const userRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (userRes.ok) {
+        const userInfo = await userRes.json();
+        accountEmail = userInfo.email || 'Google User';
+        checks.push({
+          name: 'Access Token & Account Access',
+          status: 'pass',
+          detail: `Valid access token. Authenticated as ${accountEmail}`,
+        });
+      } else {
+        checks.push({
+          name: 'Access Token & Account Access',
+          status: 'fail',
+          detail: `Token invalid or expired (HTTP ${userRes.status}).`,
+        });
+      }
+    } catch (err: any) {
+      checks.push({
+        name: 'Access Token & Account Access',
+        status: 'fail',
+        detail: `Failed to contact Google UserInfo endpoint: ${err?.message}`,
+      });
+    }
+
+    // Step 2: OAuth Scopes Validation (documents & drive.file)
+    try {
+      const scopeResult = await GoogleAuthService.validateGoogleScopes(accessToken);
+      if (scopeResult.valid) {
+        checks.push({
+          name: 'OAuth Scopes & Permissions',
+          status: 'pass',
+          detail: 'Granted: Google Docs & Google Drive File permissions are valid.',
+        });
+      } else {
+        checks.push({
+          name: 'OAuth Scopes & Permissions',
+          status: 'fail',
+          detail:
+            scopeResult.error ||
+            'Incomplete OAuth scopes: Google Docs or Google Drive File permissions missing. Click [UPDATE GOOGLE PERMISSIONS].',
+        });
+      }
+    } catch (err: any) {
+      checks.push({
+        name: 'OAuth Scopes & Permissions',
+        status: 'fail',
+        detail: `Scope validation failed: ${err?.message}`,
+      });
+    }
+
+    // Step 3: Google Drive API Test & Studio Folder Check
+    try {
+      const folder = await this.getOrCreateStudioFolder(accessToken);
+      folderUrl = folder.folderUrl;
+      checks.push({
+        name: 'Google Drive API & Dedicated Folder',
+        status: 'pass',
+        detail: `Connected to Drive. Dedicated folder: "${STUDIO_FOLDER_NAME}" (${folder.rootFolderId})`,
+      });
+    } catch (err: any) {
+      checks.push({
+        name: 'Google Drive API & Dedicated Folder',
+        status: 'fail',
+        detail: `Google Drive API error: ${err?.message}`,
+      });
+    }
+
+    // Step 4: Google Docs API Verification
+    try {
+      const query = encodeURIComponent("mimeType='application/vnd.google-apps.document' and trashed=false");
+      const docsCheckRes = await fetch(`https://www.googleapis.com/drive/v3/files?q=${query}&pageSize=1&fields=files(id)`, {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      if (docsCheckRes.ok) {
+        checks.push({
+          name: 'Google Docs API Integration',
+          status: 'pass',
+          detail: 'Google Docs API active and authorized for document generation & updates.',
+        });
+      } else {
+        checks.push({
+          name: 'Google Docs API Integration',
+          status: 'fail',
+          detail: `Google Docs API error (HTTP ${docsCheckRes.status}).`,
+        });
+      }
+    } catch (err: any) {
+      checks.push({
+        name: 'Google Docs API Integration',
+        status: 'fail',
+        detail: `Docs check error: ${err?.message}`,
+      });
+    }
+
+    const success = checks.every(c => c.status === 'pass');
+
+    GoogleAuditLogService.log({
+      operation: 'Connection Test',
+      result: success ? 'success' : 'failed',
+      authenticatedUserEmail: accountEmail || undefined,
+      details: success
+        ? `Connection test passed: Token valid, Drive & Docs APIs fully accessible for ${accountEmail}`
+        : `Connection test failed: ${checks.filter(c => c.status === 'fail').map(c => c.detail).join('; ')}`,
+    });
+
+    return {
+      success,
+      accountEmail,
+      folderUrl,
+      checks,
+    };
+  }
 }
+

@@ -321,19 +321,25 @@ export const KdpSeoResearchView: React.FC = () => {
 
     setIsSyncingGoogleDoc(true);
     try {
-      const token = await GoogleAuthService.getAccessToken();
+      let token = await GoogleAuthService.getAccessToken();
       if (!token) {
-        notify('Please connect your Google Account first in Google Docs sync', 'error');
-        return;
+        // Automatically prompt Google OAuth sign in
+        const authResult = await GoogleAuthService.signInWithGoogle();
+        if (!authResult) {
+          notify('Google connection cancelled. Connect Google account in Settings to sync.', 'warning');
+          return;
+        }
+        token = authResult.accessToken;
       }
 
-      const googleDocId = (currentProject.metadata as any)?.googleDocId;
-      if (googleDocId) {
-        await GoogleDocsService.updateBookDoc(currentProject, googleDocId, token);
+      // Sync project data
+      const syncResult = await GoogleDocsService.syncProject(currentProject, token);
+      if (syncResult?.docUrl) {
+        notify('Successfully synchronized SEO research into Google Doc!', 'success');
+        window.open(syncResult.docUrl, '_blank', 'noopener,noreferrer');
       } else {
-        await GoogleDocsService.createBookDoc(currentProject, token);
+        notify('Successfully synchronized SEO research into Google Doc!', 'success');
       }
-      notify('Successfully synchronized SEO research into Google Doc Section 13', 'success');
     } catch (err: any) {
       notify(`Failed to sync with Google Doc: ${err?.message || 'Error'}`, 'error');
     } finally {

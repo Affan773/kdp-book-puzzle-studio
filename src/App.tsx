@@ -236,7 +236,6 @@ const MainContent: React.FC = () => {
             </div>
           </div>
         );
-      case 'settings':
       case 'help':
       default:
         return <DashboardView />;

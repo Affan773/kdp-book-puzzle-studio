@@ -316,26 +316,36 @@ export class GoogleSyncQueue {
           console.error(`[GoogleSyncQueue] Error executing operation ${op.operationId}:`, opErr);
           op.lastError = opErr?.message || String(opErr);
 
+          const isScopeError =
+            opErr?.isScopeError ||
+            opErr?.status === 403 ||
+            op.lastError?.includes('insufficient') ||
+            op.lastError?.includes('scope');
+
+          const newStatus: GoogleSyncStatus = isScopeError ? 'SCOPE_UPDATE_REQUIRED' : 'error';
+
           if (project) {
             const updatedProject: Project = {
               ...project,
               googleIntegration: {
-                ...(project.googleIntegration || { googleCreatedByStudio: true, googleSyncStatus: 'error' }),
-                googleSyncStatus: 'error',
+                ...(project.googleIntegration || { googleCreatedByStudio: true, googleSyncStatus: newStatus }),
+                googleSyncStatus: newStatus,
                 lastSyncError: op.lastError,
               },
             };
             StorageService.saveProject(updatedProject);
-            this.notifyStatus(project.id, 'error', undefined, op.lastError);
+            this.notifyStatus(project.id, newStatus, undefined, op.lastError);
           }
 
           GoogleAuditLogService.log({
-            operation: 'Google Sync Failed',
+            operation: isScopeError ? 'Scope Update Required' : 'Google Sync Failed',
             result: 'failed',
             projectId: op.projectId,
             projectTitle: op.projectTitle,
             googleDocumentId: op.googleDocumentId,
-            details: `Sync operation ${op.type} failed (attempt ${op.attempts}/${op.maxAttempts}): ${op.lastError}`,
+            details: isScopeError
+              ? `Google Docs OAuth permissions are incomplete. Scope update required: ${op.lastError}`
+              : `Sync operation ${op.type} failed (attempt ${op.attempts}/${op.maxAttempts}): ${op.lastError}`,
           });
 
           if (op.attempts >= op.maxAttempts) {
@@ -359,12 +369,40 @@ export class GoogleSyncQueue {
   /**
    * Manually triggers immediate sync for a project
    */
-  public static async syncNow(project: Project): Promise<{ success: boolean; message: string; docUrl?: string }> {
+  public static async syncNow(project: Project): Promise<{
+    success: boolean;
+    message: string;
+    docUrl?: string;
+    isScopeError?: boolean;
+    isNotConnected?: boolean;
+  }> {
     const accessToken = await GoogleAuthService.getAccessToken();
     if (!accessToken) {
       return {
         success: false,
-        message: 'Google account is not connected. Please connect your Google account in Settings.',
+        message: 'Please connect your Google Account first in Google Docs sync settings.',
+        isNotConnected: true,
+      };
+    }
+
+    // Validate scopes before triggering sync
+    const scopeCheck = await GoogleAuthService.validateGoogleScopes(accessToken);
+    if (!scopeCheck.valid) {
+      const errMsg = 'Google Docs permissions need to be updated.';
+      const updated: Project = {
+        ...project,
+        googleIntegration: {
+          ...(project.googleIntegration || { googleCreatedByStudio: true, googleSyncStatus: 'SCOPE_UPDATE_REQUIRED' }),
+          googleSyncStatus: 'SCOPE_UPDATE_REQUIRED',
+          lastSyncError: errMsg,
+        },
+      };
+      StorageService.saveProject(updated);
+      this.notifyStatus(project.id, 'SCOPE_UPDATE_REQUIRED', undefined, errMsg);
+      return {
+        success: false,
+        message: errMsg,
+        isScopeError: true,
       };
     }
 
@@ -443,9 +481,34 @@ export class GoogleSyncQueue {
       }
     } catch (error: any) {
       console.error('[GoogleSyncQueue] Manual sync failed:', error);
-      const errMsg = error?.message || 'Sync failed due to API error.';
-      this.notifyStatus(project.id, 'error', undefined, errMsg);
-      return { success: false, message: errMsg };
+      const isScopeError =
+        error?.isScopeError ||
+        error?.status === 403 ||
+        String(error?.message).includes('insufficient') ||
+        String(error?.message).includes('scope');
+
+      const errMsg = isScopeError
+        ? 'Google Docs permissions need to be updated. (Status 403 insufficient authentication scopes)'
+        : error?.message || 'Sync failed due to API error.';
+
+      const newStatus: GoogleSyncStatus = isScopeError ? 'SCOPE_UPDATE_REQUIRED' : 'error';
+
+      const updated: Project = {
+        ...project,
+        googleIntegration: {
+          ...(project.googleIntegration || { googleCreatedByStudio: true, googleSyncStatus: newStatus }),
+          googleSyncStatus: newStatus,
+          lastSyncError: errMsg,
+        },
+      };
+      StorageService.saveProject(updated);
+      this.notifyStatus(project.id, newStatus, undefined, errMsg);
+
+      return {
+        success: false,
+        message: errMsg,
+        isScopeError,
+      };
     }
   }
 

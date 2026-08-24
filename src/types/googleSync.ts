@@ -4,7 +4,17 @@ export type GoogleSyncStatus =
   | 'error'
   | 'not_connected'
   | 'not_found'
-  | 'pending';
+  | 'pending'
+  | 'SCOPE_UPDATE_REQUIRED';
+
+export interface GoogleScopeValidationResult {
+  docs: boolean;
+  driveFile: boolean;
+  userEmail: boolean;
+  valid: boolean;
+  scopeString?: string;
+  error?: string;
+}
 
 export interface GoogleIntegration {
   googleDocumentId?: string;
@@ -51,7 +61,10 @@ export type GoogleAuditOperation =
   | 'Google Account Connected'
   | 'Google Account Disconnected'
   | 'Google Drive Folder Created'
-  | 'Google Sync Retried';
+  | 'Google Sync Retried'
+  | 'Connection Test'
+  | 'Scope Update Required'
+  | 'Google Permissions Updated';
 
 export interface GoogleAuditLogEntry {
   id: string;
@@ -72,4 +85,10 @@ export interface GoogleDocsSyncSettings {
   folderName: string;
   connectedEmail?: string;
   lastConnectedAt?: string;
+  googleRootFolderId?: string;
+  googleBooksFolderId?: string;
+  googleProjectsFolderId?: string;
+  googleFolderUrl?: string;
+  googleCreatedByStudio?: boolean;
+  scopeStatus?: 'valid' | 'SCOPE_UPDATE_REQUIRED' | 'unverified';
 }

@@ -667,6 +667,20 @@ export class StorageService {
     IndexedDbService.put('settings', { id: 'user_settings', ...settings }).catch(() => {});
   }
 
+  public static updateSettings(partial: Partial<UserSettings>): UserSettings {
+    const current = this.getSettings();
+    const updated: UserSettings = {
+      ...current,
+      ...partial,
+      googleDocsSync: {
+        ...current.googleDocsSync,
+        ...(partial.googleDocsSync || {}),
+      },
+    };
+    this.saveSettings(updated);
+    return updated;
+  }
+
   // --- STORAGE METRICS ---
   public static getStorageMetrics(): StorageMetrics {
     const projects = this.getProjects();

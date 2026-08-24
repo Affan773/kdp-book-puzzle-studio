@@ -179,7 +179,7 @@ export const SettingsView: React.FC = () => {
 
   const navTabs: { id: typeof activeTab; label: string; icon: React.ReactNode }[] = [
     { id: 'general', label: 'General & Appearance', icon: <Sliders className="w-4 h-4" /> },
-    { id: 'googleDocs', label: 'Google Docs & Drive', icon: <FileText className="w-4 h-4 text-blue-500" /> },
+    { id: 'googleDocs', label: 'Integrations: Google Docs', icon: <FileText className="w-4 h-4 text-blue-500" /> },
     { id: 'editor', label: 'Canvas & Editor', icon: <Magnet className="w-4 h-4" /> },
     { id: 'book', label: 'Book & KDP Defaults', icon: <BookOpen className="w-4 h-4" /> },
     { id: 'puzzles', label: 'Puzzle Engine', icon: <Grid3X3 className="w-4 h-4" /> },
